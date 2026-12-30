@@ -53,7 +53,7 @@ function raw(ws, data, binary) {
 }
 const tell = (ws, o) => raw(ws, JSON.stringify(o), false);
 const fail = (ws, code) => tell(ws, { t: 'error', code });
-const info = (r) => ({ id: r.id, name: r.name, map: r.map, mode: r.mode, players: r.peers.size, max: r.max, chat: r.chat, ver: r.ver });
+const info = (r) => ({ id: r.id, name: r.name, map: r.map, mode: r.mode, players: r.peers.size, max: r.max, chat: r.chat, ver: r.ver, lock: r.pass !== '' });
 
 function leave(ws) {
   const r = ws.room;
@@ -75,7 +75,7 @@ const act = {
     if (rooms.size >= MAX_ROOMS) return fail(ws, 'rooms');
     let id; do id = crypto.randomBytes(4).toString('hex'); while (rooms.has(id));
     const r = { id, name: clean(m.name, 28) || 'RecWar', map: clean(m.map, 40), mode: int(m.mode, 0, 2, 0),
-      max: int(m.max, 2, MAX_PLAYERS, 2), chat: m.chat !== false, ver: ws.ver, peers: new Map([[0, ws]]) };
+      max: int(m.max, 2, MAX_PLAYERS, 2), chat: m.chat !== false, ver: ws.ver, pass: clean(m.pass, 24), peers: new Map([[0, ws]]) };
     rooms.set(id, r);
     ws.room = r; ws.no = 0;
     tell(ws, { t: 'created', room: info(r) });
@@ -86,6 +86,10 @@ const act = {
     if (!r) return fail(ws, 'gone');
     if (r.ver !== ws.ver) return fail(ws, 'version');
     if (r.peers.size >= r.max) return fail(ws, 'full');
+    if (r.pass !== '' && clean(m.pass, 24) !== r.pass) {
+      if (++ws.wrong > 10) return ws.terminate(); // sifre denemesi
+      return fail(ws, 'password');
+    }
     let no = 1; while (r.peers.has(no)) no++;
     r.peers.set(no, ws);
     ws.room = r; ws.no = no;
@@ -114,7 +118,7 @@ const wss = new WebSocketServer({ server: web, maxPayload: 16384, perMessageDefl
 
 wss.on('connection', (ws) => {
   if (wss.clients.size > MAX_CLIENTS) return ws.close(1013, 'busy');
-  Object.assign(ws, { room: null, no: 0, ver: 0, alive: true, budget: 300 });
+  Object.assign(ws, { room: null, no: 0, ver: 0, alive: true, budget: 300, wrong: 0 });
   ws.on('pong', () => { ws.alive = true; });
   ws.on('error', () => {});
   ws.on('close', () => leave(ws));

@@ -1,6 +1,6 @@
 # recwar-relay
 
-RecWar'ın oda listesi ve mesaj aktarma sunucusu. Oyun dosyası içermez; maçı odayı kuranın bilgisayarı hesaplar; o çıkınca sunucu maçı sıradaki oyuncuya devreder.
+RecWar'ın oda listesi ve mesaj aktarma sunucusu. Oyun dosyası içermez; maçı odayı kuranın bilgisayarı hesaplar; o çıkınca sunucu maçı bağlantısı en iyi oyuncuya devreder.
 
 **Render:** New > Web Service > bu depo. Language `Node`, Build Command `npm install`, Start Command `npm start`, Instance Type **Free**.
 

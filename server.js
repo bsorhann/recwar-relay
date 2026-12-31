@@ -1,6 +1,6 @@
 // RecWar aktarma sunucusu: oda listesini tutar, oyunculari odaya sokar ve mesajlari iletir.
 // Oyun burada calismaz; maci oyunculardan birinin (kurucunun) bilgisayari hesaplar.
-// Kurucu cikar ya da donarsa oda, maci izlemekte olan siradaki oyuncuya devredilir.
+// Kurucu cikar ya da donarsa oda, macin icindeki baglantisi en iyi oyuncuya devredilir.
 //
 // Metin mesajlari (JSON): oda islemleri.
 // Ikili mesajlar: oyun verisi. Ilk bayt hedef oyuncu (255 = herkes); iletirken gonderenin numarasi yazilir.
@@ -58,14 +58,31 @@ const tell = (ws, o) => raw(ws, JSON.stringify(o), false);
 const fail = (ws, code) => tell(ws, { t: 'error', code });
 const info = (r) => ({ id: r.id, name: r.name, map: r.map, mode: r.mode, players: r.peers.size, max: r.max, chat: r.chat, ver: r.ver, lock: r.pass !== '' });
 
+// Baglantisi en iyi oyuncu: gecikmesi dusuk ve duzenli olan. Fark onemsizse (20 ms) odaya once giren.
+const score = (p) => (p.lag === null ? 5000 : p.lag + 2 * p.wobble);
+function best(list) {
+  const top = Math.min(...list.map(score));
+  return list.find((p) => score(p) <= top + 20);
+}
+// Oyunun PING paketi: [hedef, 8, son olculen gecikme (2 bayt), zaman]. Oyuncular bunu duzenli yollar.
+const PING = 8;
+function measure(ws, d) {
+  if (d[1] !== PING || d.length < 8) return;
+  const ms = d.readUInt16LE(2);
+  if (ms === 0) return; // henuz olcmemis
+  if (ws.lag === null) { ws.lag = ms; return; }
+  ws.wobble += (Math.abs(ms - ws.lag) - ws.wobble) / 4;
+  ws.lag += (ms - ws.lag) / 4;
+}
+
 function leave(ws) {
   const r = ws.room;
   if (!r) return;
   ws.room = null;
   r.peers.delete(ws.no);
   if (ws.no !== r.host) return tell(r.peers.get(r.host), { t: 'left', no: ws.no });
-  const next = r.ver >= MIGRATE_VER && [...r.peers.values()].find((p) => p.able && p.readyState === WebSocket.OPEN);
-  if (next) { // en eski oyuncu devralir; once o ogrenmeli ki digerlerine cevap verebilsin
+  const next = r.ver >= MIGRATE_VER && best([...r.peers.values()].filter((p) => p.able && p.readyState === WebSocket.OPEN));
+  if (next) { // once o ogrenmeli ki digerlerine cevap verebilsin
     r.host = next.no;
     next.heard = Date.now();
     tell(next, { t: 'host', no: r.host });
@@ -87,7 +104,7 @@ const act = {
     const r = { id, name: clean(m.name, 28) || 'RecWar', map: clean(m.map, 40), mode: int(m.mode, 0, 2, 0),
       max: int(m.max, 2, MAX_PLAYERS, 2), chat: m.chat !== false, ver: ws.ver, pass: clean(m.pass, 24), host: 0, peers: new Map([[0, ws]]) };
     rooms.set(id, r);
-    ws.room = r; ws.no = 0; ws.able = false;
+    ws.room = r; ws.no = 0; ws.able = false; ws.lag = null; ws.wobble = 0;
     tell(ws, { t: 'created', room: info(r) });
   },
   join(ws, m) {
@@ -102,7 +119,7 @@ const act = {
     }
     let no = 0; while (r.peers.has(no)) no++;
     r.peers.set(no, ws);
-    ws.room = r; ws.no = no; ws.able = false;
+    ws.room = r; ws.no = no; ws.able = false; ws.lag = null; ws.wobble = 0;
     tell(ws, { t: 'joined', no, host: r.host, room: info(r) });
   },
   able(ws) { ws.able = true; }, // maci goruyor: gerekirse devralabilir
@@ -115,6 +132,7 @@ function game(ws, d) {
   if (!r || d.length < 2) return;
   const to = d[0];
   d[0] = ws.no;
+  if (ws.no !== r.host) measure(ws, d);
   if (ws.no !== r.host) return raw(r.peers.get(r.host), d, true); // oyuncular yalnizca kurucuyla konusur
   ws.heard = Date.now();
   if (to === 255) { for (const p of r.peers.values()) if (p !== ws) raw(p, d, true); }
@@ -130,7 +148,7 @@ const wss = new WebSocketServer({ server: web, maxPayload: 16384, perMessageDefl
 
 wss.on('connection', (ws) => {
   if (wss.clients.size > MAX_CLIENTS) return ws.close(1013, 'busy');
-  Object.assign(ws, { room: null, no: 0, ver: 0, alive: true, budget: 300, wrong: 0, able: false, heard: 0 });
+  Object.assign(ws, { room: null, no: 0, ver: 0, alive: true, budget: 300, wrong: 0, able: false, heard: 0, lag: null, wobble: 0 });
   ws.on('pong', () => { ws.alive = true; });
   ws.on('error', () => {});
   ws.on('close', () => leave(ws));

@@ -1,5 +1,6 @@
 // RecWar aktarma sunucusu: oda listesini tutar, oyunculari odaya sokar ve mesajlari iletir.
-// Oyun burada calismaz; maci odayi kuran oyuncunun bilgisayari hesaplar.
+// Oyun burada calismaz; maci oyunculardan birinin (kurucunun) bilgisayari hesaplar.
+// Kurucu cikar ya da donarsa oda, maci izlemekte olan siradaki oyuncuya devredilir.
 //
 // Metin mesajlari (JSON): oda islemleri.
 // Ikili mesajlar: oyun verisi. Ilk bayt hedef oyuncu (255 = herkes); iletirken gonderenin numarasi yazilir.
@@ -11,6 +12,8 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = process.env.PORT || 8080;
 const LIMIT = (Number(process.env.LIMIT_GB) || 4) * 1e9; // aylik cikis siniri (Render'in 5 GB'i Kingsgrid ile ortak)
 const MAX_CLIENTS = 60, MAX_ROOMS = 15, MAX_PLAYERS = 4;
+const MIGRATE_VER = 6; // devralmayi bilen ilk oyun surumu
+const SILENT = (Number(process.env.SILENT_SEC) || 8) * 1000; // kurucu bu kadar susarsa gitmis sayilir
 const OVERHEAD = 60; // her mesajin ag basliklari icin yaklasik pay
 
 // ---------------------------------------------------------------- kota sayaci
@@ -40,7 +43,7 @@ function readNote(n) {
 }
 
 // ---------------------------------------------------------------- odalar
-const rooms = new Map(); // kod -> {id, name, map, mode, max, chat, ver, peers: Map(no -> ws)}
+const rooms = new Map(); // kod -> {id, name, map, mode, max, chat, ver, host: no, peers: Map(no -> ws)}
 const clean = (s, n) => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, n);
 const int = (v, a, b, d) => (Number.isFinite(+v) ? Math.min(b, Math.max(a, Math.round(+v))) : d);
 
@@ -60,10 +63,17 @@ function leave(ws) {
   if (!r) return;
   ws.room = null;
   r.peers.delete(ws.no);
-  if (ws.no === 0) { // odayi kuran cikti: oda kapanir
-    rooms.delete(r.id);
-    for (const p of r.peers.values()) { p.room = null; tell(p, { t: 'closed' }); }
-  } else if (r.peers.get(0)) tell(r.peers.get(0), { t: 'left', no: ws.no });
+  if (ws.no !== r.host) return tell(r.peers.get(r.host), { t: 'left', no: ws.no });
+  const next = r.ver >= MIGRATE_VER && [...r.peers.values()].find((p) => p.able && p.readyState === WebSocket.OPEN);
+  if (next) { // en eski oyuncu devralir; once o ogrenmeli ki digerlerine cevap verebilsin
+    r.host = next.no;
+    next.heard = Date.now();
+    tell(next, { t: 'host', no: r.host });
+    for (const p of r.peers.values()) if (p !== next) tell(p, { t: 'host', no: r.host });
+    return;
+  }
+  rooms.delete(r.id);
+  for (const p of r.peers.values()) { p.room = null; tell(p, { t: 'closed' }); }
 }
 
 const act = {
@@ -75,9 +85,9 @@ const act = {
     if (rooms.size >= MAX_ROOMS) return fail(ws, 'rooms');
     let id; do id = crypto.randomBytes(4).toString('hex'); while (rooms.has(id));
     const r = { id, name: clean(m.name, 28) || 'RecWar', map: clean(m.map, 40), mode: int(m.mode, 0, 2, 0),
-      max: int(m.max, 2, MAX_PLAYERS, 2), chat: m.chat !== false, ver: ws.ver, pass: clean(m.pass, 24), peers: new Map([[0, ws]]) };
+      max: int(m.max, 2, MAX_PLAYERS, 2), chat: m.chat !== false, ver: ws.ver, pass: clean(m.pass, 24), host: 0, peers: new Map([[0, ws]]) };
     rooms.set(id, r);
-    ws.room = r; ws.no = 0;
+    ws.room = r; ws.no = 0; ws.able = false;
     tell(ws, { t: 'created', room: info(r) });
   },
   join(ws, m) {
@@ -90,12 +100,13 @@ const act = {
       if (++ws.wrong > 10) return ws.terminate(); // sifre denemesi
       return fail(ws, 'password');
     }
-    let no = 1; while (r.peers.has(no)) no++;
+    let no = 0; while (r.peers.has(no)) no++;
     r.peers.set(no, ws);
-    ws.room = r; ws.no = no;
-    tell(ws, { t: 'joined', no, room: info(r) });
+    ws.room = r; ws.no = no; ws.able = false;
+    tell(ws, { t: 'joined', no, host: r.host, room: info(r) });
   },
-  update(ws, m) { if (ws.room && ws.no === 0) ws.room.map = clean(m.map, 40); },
+  able(ws) { ws.able = true; }, // maci goruyor: gerekirse devralabilir
+  update(ws, m) { if (ws.room && ws.no === ws.room.host) ws.room.map = clean(m.map, 40); },
   leave,
 };
 
@@ -104,9 +115,10 @@ function game(ws, d) {
   if (!r || d.length < 2) return;
   const to = d[0];
   d[0] = ws.no;
-  if (ws.no !== 0) return r.peers.get(0) && raw(r.peers.get(0), d, true); // oyuncular yalnizca kurucuyla konusur
-  if (to === 255) { for (const [no, p] of r.peers) if (no) raw(p, d, true); }
-  else if (to && r.peers.get(to)) raw(r.peers.get(to), d, true);
+  if (ws.no !== r.host) return raw(r.peers.get(r.host), d, true); // oyuncular yalnizca kurucuyla konusur
+  ws.heard = Date.now();
+  if (to === 255) { for (const p of r.peers.values()) if (p !== ws) raw(p, d, true); }
+  else if (to !== r.host && r.peers.get(to)) raw(r.peers.get(to), d, true);
 }
 
 // ---------------------------------------------------------------- baglantilar
@@ -118,7 +130,7 @@ const wss = new WebSocketServer({ server: web, maxPayload: 16384, perMessageDefl
 
 wss.on('connection', (ws) => {
   if (wss.clients.size > MAX_CLIENTS) return ws.close(1013, 'busy');
-  Object.assign(ws, { room: null, no: 0, ver: 0, alive: true, budget: 300, wrong: 0 });
+  Object.assign(ws, { room: null, no: 0, ver: 0, alive: true, budget: 300, wrong: 0, able: false, heard: 0 });
   ws.on('pong', () => { ws.alive = true; });
   ws.on('error', () => {});
   ws.on('close', () => leave(ws));
@@ -132,7 +144,17 @@ wss.on('connection', (ws) => {
   });
 });
 
-setInterval(() => { for (const ws of wss.clients) ws.budget = Math.min(600, ws.budget + 200); }, 1000);
+let beat = Date.now();
+setInterval(() => {
+  const now = Date.now(), late = now - beat > 3000; // sunucunun kendisi takildiysa kimseyi suclama
+  beat = now;
+  for (const ws of wss.clients) ws.budget = Math.min(600, ws.budget + 200);
+  for (const r of [...rooms.values()]) {
+    const h = r.peers.get(r.host);
+    if (late || r.ver < MIGRATE_VER || ![...r.peers.values()].some((p) => p !== h && p.able)) { h.heard = now; continue; }
+    if (now - h.heard > SILENT) { leave(h); tell(h, { t: 'closed', why: 'silent' }); }
+  }
+}, 1000);
 setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.alive) { ws.terminate(); continue; }

@@ -1,24 +1,24 @@
-// RecWar aktarma sunucusu: oda listesini tutar, oyunculari odaya sokar ve mesajlari iletir.
-// Oyun burada calismaz; maci oyunculardan birinin (kurucunun) bilgisayari hesaplar.
-// Kurucu cikar ya da donarsa oda, macin icindeki baglantisi en iyi oyuncuya devredilir.
+// RecWar relay server: keeps the room list, lets players into rooms and forwards messages.
+// The game does not run here; the PC of one player (the host) runs the match.
+// If the host leaves or freezes, the room goes to the player in the match with the best connection.
 //
-// Metin mesajlari (JSON): oda islemleri.
-// Ikili mesajlar: oyun verisi. Ilk bayt hedef oyuncu (255 = herkes); iletirken gonderenin numarasi yazilir.
+// Text messages (JSON): room requests.
+// Binary messages: game data. The first byte is the target player (255 = everyone); it is replaced by the sender's number.
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const PORT = process.env.PORT || 8080;
-const LIMIT = (Number(process.env.LIMIT_GB) || 4) * 1e9; // aylik cikis siniri (Render'in 5 GB'i Kingsgrid ile ortak)
+const LIMIT = (Number(process.env.LIMIT_GB) || 4) * 1e9; // monthly outbound limit (Render's free 5 GB is shared with other services)
 const MAX_CLIENTS = 60, MAX_ROOMS = 15, MAX_PLAYERS = 4;
-const MIGRATE_VER = 6; // devralmayi bilen ilk oyun surumu
-const SILENT = (Number(process.env.SILENT_SEC) || 8) * 1000; // kurucu bu kadar susarsa gitmis sayilir
-const OVERHEAD = 60; // her mesajin ag basliklari icin yaklasik pay
+const MIGRATE_VER = 6; // first game version that can take over a match
+const SILENT = (Number(process.env.SILENT_SEC) || 8) * 1000; // a host that stays silent this long counts as gone
+const OVERHEAD = 60; // rough allowance for the network headers of each message
 
-// ---------------------------------------------------------------- kota sayaci
-// Ucretsiz sunucu uyuyunca bellegi silinir. Bu yuzden sayac, imzali bir not olarak oyuncularda da durur:
-// oyuncu baglaninca notu geri getirir, sunucu en yuksek degerden saymaya devam eder.
+// ---------------------------------------------------------------- quota counter
+// A free server loses its memory when it sleeps. So the counter is also kept by the players, as a signed note:
+// they bring the note back when they connect and the server continues from the highest value.
 const SECRET = process.env.SECRET || process.env.RENDER_SERVICE_ID || crypto.randomBytes(16).toString('hex');
 const BOOT = crypto.randomBytes(4).toString('hex');
 let month = '', base = 0, own = 0;
@@ -42,14 +42,14 @@ function readNote(n) {
   if (p[0] === month && p[2] !== BOOT) base = Math.max(base, Number(p[1]) || 0);
 }
 
-// ---------------------------------------------------------------- odalar
-const rooms = new Map(); // kod -> {id, name, map, mode, max, chat, ver, host: no, peers: Map(no -> ws)}
+// ---------------------------------------------------------------- rooms
+const rooms = new Map(); // code -> {id, name, map, mode, max, chat, ver, host: no, peers: Map(no -> ws)}
 const clean = (s, n) => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, n);
 const int = (v, a, b, d) => (Number.isFinite(+v) ? Math.min(b, Math.max(a, Math.round(+v))) : d);
 
 function raw(ws, data, binary) {
   if (ws.readyState !== WebSocket.OPEN) return;
-  if (ws.bufferedAmount > 1e6) return ws.terminate(); // yetisemeyen baglanti
+  if (ws.bufferedAmount > 1e6) return ws.terminate(); // connection that cannot keep up
   roll();
   own += data.length + OVERHEAD;
   ws.send(data, { binary });
@@ -58,18 +58,18 @@ const tell = (ws, o) => raw(ws, JSON.stringify(o), false);
 const fail = (ws, code) => tell(ws, { t: 'error', code });
 const info = (r) => ({ id: r.id, name: r.name, map: r.map, mode: r.mode, players: r.peers.size, max: r.max, chat: r.chat, ver: r.ver, lock: r.pass !== '' });
 
-// Baglantisi en iyi oyuncu: gecikmesi dusuk ve duzenli olan. Fark onemsizse (20 ms) odaya once giren.
+// The player with the best connection: low and steady latency. If the difference is small (20 ms), whoever joined first.
 const score = (p) => (p.lag === null ? 5000 : p.lag + 2 * p.wobble);
 function best(list) {
   const top = Math.min(...list.map(score));
   return list.find((p) => score(p) <= top + 20);
 }
-// Oyunun PING paketi: [hedef, 8, son olculen gecikme (2 bayt), zaman]. Oyuncular bunu duzenli yollar.
+// The game's PING packet: [target, 8, last measured latency (2 bytes), time]. Players send it regularly.
 const PING = 8;
 function measure(ws, d) {
   if (d[1] !== PING || d.length < 8) return;
   const ms = d.readUInt16LE(2);
-  if (ms === 0) return; // henuz olcmemis
+  if (ms === 0) return; // not measured yet
   if (ws.lag === null) { ws.lag = ms; return; }
   ws.wobble += (Math.abs(ms - ws.lag) - ws.wobble) / 4;
   ws.lag += (ms - ws.lag) / 4;
@@ -82,7 +82,7 @@ function leave(ws) {
   r.peers.delete(ws.no);
   if (ws.no !== r.host) return tell(r.peers.get(r.host), { t: 'left', no: ws.no });
   const next = r.ver >= MIGRATE_VER && best([...r.peers.values()].filter((p) => p.able && p.readyState === WebSocket.OPEN));
-  if (next) { // once o ogrenmeli ki digerlerine cevap verebilsin
+  if (next) { // must hear it first, to be able to answer the others
     r.host = next.no;
     next.heard = Date.now();
     tell(next, { t: 'host', no: r.host });
@@ -114,7 +114,7 @@ const act = {
     if (r.ver !== ws.ver) return fail(ws, 'version');
     if (r.peers.size >= r.max) return fail(ws, 'full');
     if (r.pass !== '' && clean(m.pass, 24) !== r.pass) {
-      if (++ws.wrong > 10) return ws.terminate(); // sifre denemesi
+      if (++ws.wrong > 10) return ws.terminate(); // guessing passwords
       return fail(ws, 'password');
     }
     let no = 0; while (r.peers.has(no)) no++;
@@ -122,7 +122,7 @@ const act = {
     ws.room = r; ws.no = no; ws.able = false; ws.lag = null; ws.wobble = 0;
     tell(ws, { t: 'joined', no, host: r.host, room: info(r) });
   },
-  able(ws) { ws.able = true; }, // maci goruyor: gerekirse devralabilir
+  able(ws) { ws.able = true; }, // sees the match: can take over if needed
   update(ws, m) { if (ws.room && ws.no === ws.room.host) ws.room.map = clean(m.map, 40); },
   leave,
 };
@@ -133,16 +133,16 @@ function game(ws, d) {
   const to = d[0];
   d[0] = ws.no;
   if (ws.no !== r.host) measure(ws, d);
-  if (ws.no !== r.host) return raw(r.peers.get(r.host), d, true); // oyuncular yalnizca kurucuyla konusur
+  if (ws.no !== r.host) return raw(r.peers.get(r.host), d, true); // players only talk to the host
   ws.heard = Date.now();
   if (to === 255) { for (const p of r.peers.values()) if (p !== ws) raw(p, d, true); }
   else if (to !== r.host && r.peers.get(to)) raw(r.peers.get(to), d, true);
 }
 
-// ---------------------------------------------------------------- baglantilar
+// ---------------------------------------------------------------- connections
 const web = http.createServer((q, s) => {
   s.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-  s.end(`RecWar relay: ${rooms.size} oda, bu ay yaklasik ${(used() / 1e9).toFixed(2)} GB\n`);
+  s.end(`RecWar relay: ${rooms.size} rooms, about ${(used() / 1e9).toFixed(2)} GB this month\n`);
 });
 const wss = new WebSocketServer({ server: web, maxPayload: 16384, perMessageDeflate: false });
 
@@ -154,7 +154,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => leave(ws));
   ws.on('message', (d, binary) => {
     ws.alive = true;
-    if (--ws.budget < 0) return ws.terminate(); // saniyede en cok ~200 mesaj
+    if (--ws.budget < 0) return ws.terminate(); // at most ~200 messages per second
     if (binary) return game(ws, d);
     let m;
     try { m = JSON.parse(d.toString()); } catch { return; }
@@ -164,7 +164,7 @@ wss.on('connection', (ws) => {
 
 let beat = Date.now();
 setInterval(() => {
-  const now = Date.now(), late = now - beat > 3000; // sunucunun kendisi takildiysa kimseyi suclama
+  const now = Date.now(), late = now - beat > 3000; // blame nobody if the server itself was stuck
   beat = now;
   for (const ws of wss.clients) ws.budget = Math.min(600, ws.budget + 200);
   for (const r of [...rooms.values()]) {
@@ -181,4 +181,4 @@ setInterval(() => {
   }
 }, 15000);
 
-web.listen(PORT, () => console.log(`RecWar relay ${PORT} portunda`));
+web.listen(PORT, () => console.log(`RecWar relay on port ${PORT}`));
